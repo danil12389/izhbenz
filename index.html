@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Мониторинг АЗС Ижевск</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    
+    <style>
+        body, html { margin: 0; padding: 0; height: 100%; font-family: Arial, sans-serif; }
+        #map { width: 100%; height: 100vh; }
+        .popup-content h3 { margin: 0 0 5px 0; font-size: 16px; }
+        .popup-content p { margin: 5px 0; font-size: 14px; }
+        .popup-content button {
+            margin-top: 10px; background: #007bff; color: white; border: none;
+            padding: 6px 12px; cursor: pointer; border-radius: 4px; font-weight: bold;
+            width: 100%; display: block; box-sizing: border-box;
+        }
+        .status-yes { color: green; font-weight: bold; }
+        .status-no { color: red; font-weight: bold; }
+        .status-unknown { color: gray; font-style: italic; }
+    </style>
+</head>
+<body>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    
+    <script>
+const API_URL = 'http://45.151.62.154/api';
+
+const map = L.map('map').setView([56.85, 53.20], 12); 
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+// --- КРАСИВЫЕ И НАДЕЖНЫЕ CSS-МАРКЕРЫ ТРЕХ ЦВЕТОВ ---
+
+// Добавляем стили для каплевидных маркеров в HEAD
+const markerStyles = document.createElement('style');
+markerStyles.innerHTML = `
+    .custom-pin {
+        width: 36px;
+        height: 36px;
+        border-radius: 50% 50% 50% 0;
+        position: absolute;
+        transform: rotate(-45deg);
+        left: 50%;
+        top: 50%;
+        margin: -18px 0 0 -18px;
+        border: 2px solid #ffffff;
+        box-shadow: 0 2px 5px rgba(0,0,0,0.4);
+    }
+    .custom-pin::after {
+        content: '';
+        width: 14px;
+        height: 14px;
+        margin: 11px 0 0 11px;
+        background: #ffffff;
+        position: absolute;
+        border-radius: 50%;
+    }
+    /* Четкие цвета для трех статусов */
+    .pin-yellow { background: #ffc107; } /* Нет инфы — Желтый */
+    .pin-green  { background: #28a745; } /* Есть бензин — Зеленый */
+    .pin-red    { background: #dc3545; } /* Нет бензина — Красный */
+`;
+document.head.appendChild(markerStyles);
+
+// Размеры интерактивной зоны (увеличены, чтобы легко попадать пальцем)
+const iconConfig = {
+    className: '', // очищаем дефолтные стили Leaflet
+    iconSize: [40, 40],
+    iconAnchor: [20, 40],
+    popupAnchor: [0, -40]
+};
+
+// Функция создания html-иконки нужного цвета
+function createGasIcon(colorClass) {
+    return L.divIcon({
+        ...iconConfig,
+        html: `<div class="custom-pin ${colorClass}"></div>`
+    });
+}
+
+// Готовые иконки для использования в коде
+const iconYellow = createGasIcon('pin-yellow');
+const iconGreen  = createGasIcon('pin-green');
+const iconRed    = createGasIcon('pin-red');API_URL
+
+
+function formatDbDate(dateString) {
+    if (!dateString) return "нет данных";
+    const date = new Date(dateString);
+    return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + ' ' + date.toLocaleDateString('ru-RU');
+}
+
+let stationsLayer;
+
+async function loadMapData() {
+    try {
+        const responseDb = await fetch(`${API_URL}/statuses`);
+        const dbStatuses = await responseDb.json();
+        
+        const statusMap = {};
+        dbStatuses.forEach(row => {
+            statusMap[row.station_id] = { has_gas: row.has_gas === 1, updated_at: row.updated_at };
+        });
+
+        const responseGeo = await fetch('stations.geojson');
+        const geojsonData = await responseGeo.json();
+
+        if (stationsLayer) {
+            map.removeLayer(stationsLayer);
+        }
+
+        stationsLayer = L.geoJSON(geojsonData, {
+            // ТОЧНАЯ ЛОГИКА ОКРАСКИ ДЛЯ ТОЧЕК
+            pointToLayer: function (feature, latlng) {
+                const stationId = String(feature.id);
+                const dbInfo = statusMap[stationId];
+                
+                let currentIcon = iconYellow; // По умолчанию ТОЧНО желтый
+                if (dbInfo !== undefined) { // Проверяем, есть ли запись в БД вообще
+                    currentIcon = dbInfo.has_gas ? iconGreen : iconRed;
+                }
+                
+                return L.marker(latlng, { icon: currentIcon });
+            },
+            onEachFeature: function (feature, layer) {
+                const name = feature.properties.name || "АЗС без названия";
+                const stationId = String(feature.id);
+
+                const dbInfo = statusMap[stationId];
+                let statusText = "Нет информации";
+                let statusClass = "status-unknown";
+                let timeText = "ни разу не обновлялось";
+
+                if (dbInfo !== undefined) {
+                    statusText = dbInfo.has_gas ? 'Бензин ЕСТЬ' : 'Бензина НЕТ';
+                    statusClass = dbInfo.has_gas ? 'status-yes' : 'status-no';
+                    timeText = formatDbDate(dbInfo.updated_at);
+                }
+
+                const popupHtml = `
+                    <div class="popup-content">
+                        <h3>${name}</h3>
+                        <p>Статус: <span class="${statusClass}">${statusText}</span></p>
+                        <p><small>Обновлено: ${timeText}</small></p>
+                        <hr>
+                        <button onclick="reportGas('${stationId}', true)">👍 Бензин есть</button>
+                        <button onclick="reportGas('${stationId}', false)" style="background:#dc3545;">👎 Бензина нет</button>
+                    </div>
+                `;
+                layer.bindPopup(popupHtml);
+
+                // ТОЧНАЯ ЛОГИКА ОКРАСКИ ДЛЯ ЦЕНТРА ПОЛИГОНОВ
+                if (layer.getBounds) {
+                    const center = layer.getBounds().getCenter();
+                    
+                    let currentIcon = iconYellow; // Для бывших "синих квадратов" тоже по умолчанию желтый
+                    if (dbInfo !== undefined) {
+                        currentIcon = dbInfo.has_gas ? iconGreen : iconRed;
+                    }
+
+                    const centerMarker = L.marker(center, { icon: currentIcon, interactive: true });
+                    centerMarker.bindPopup(popupHtml);
+                    centerMarker.addTo(map);
+                }
+            },
+            style: function() { return { color: "transparent", fillColor: "transparent" }; }
+        });
+
+        stationsLayer.addTo(map);
+
+    } catch (err) {
+        console.error('Ошибка при обновлении карты:', err);
+    }
+}
+
+async function reportGas(stationId, isAvailable) {
+    try {
+        const response = await fetch(`${API_URL}/report`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ station_id: stationId, has_gas: isAvailable })
+        });
+
+        if (!response.ok) throw new Error('Ошибка сервера при записи');
+
+        map.closePopup();
+        await loadMapData(); 
+        
+    } catch (err) {
+        console.error('Ошибка отправки статуса:', err);
+        alert('Не удалось сохранить статус.');
+    }
+}
+
+loadMapData();
+    </script>
+</body>
+</html>
